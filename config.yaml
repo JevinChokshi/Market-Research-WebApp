@@ -1,0 +1,145 @@
+# =============================================================================
+# Market Pulse configuration. API keys live in .env (see .env.example).
+# Everything that drives the business logic (roles, calibration, scorecard,
+# verdict bands) is here, so results can be audited and tuned without code changes.
+# =============================================================================
+app:
+  title: "Market Pulse"
+  tagline: "Is there real, durable demand for this product?"
+  default_product: "Oziva Phyto Ceramide+ Collagen For Skin Barrier Repair - Blueberry 15 Sachet"
+
+# -----------------------------------------------------------------------------
+# LLM: keyword design. The plan is cached on disk per (product, market, roles),
+# so re-running the same product ALWAYS reuses the same keywords.
+# -----------------------------------------------------------------------------
+llm:
+  model: "gemini-3.5-flash-lite"
+  fallback_models: ["gemini-3.5-flash", "gemini-3.1-flash-lite"]
+  temperature: 0.0          # deterministic decoding; raise to 1.0 if a model misbehaves (the cache keeps runs stable)
+  seed: 42
+  cache_plans: true
+
+# -----------------------------------------------------------------------------
+# Keyword roles. Exactly one keyword per role is generated (max 5 = Google Trends limit).
+# The descriptions are injected into the LLM prompt.
+# -----------------------------------------------------------------------------
+research:
+  keyword_roles:
+    - id: category
+      label: "Category (anchor)"
+      optional: false
+      description: "The broad product category a buyer searches before choosing a product type. Highest search volume of the set. Example: 'iron supplements'."
+    - id: product
+      label: "Product"
+      optional: false
+      description: "The product type itself, as consumers search it, brand-free. Example: 'iron gummies'."
+    - id: ingredient
+      label: "Key ingredient"
+      optional: false
+      description: "The hero active ingredient in the form people search it as a supplement or medicine, never the bare element or generic word. Example: 'ferrous sulfate' (not 'iron')."
+    - id: substitute
+      label: "Substitute"
+      optional: true
+      description: "A non-product alternative that satisfies the same need, showing competing routes to the same outcome. Example: 'iron rich foods'."
+    - id: need
+      label: "Underlying need"
+      optional: false
+      description: "The condition, problem or desire that drives purchase. Example: 'anemia'."
+
+# -----------------------------------------------------------------------------
+# Google Trends / SerpApi
+# -----------------------------------------------------------------------------
+trends:
+  default_location: "India"
+  default_timeframe: "Past 5 years"     # 5 years is needed for a statistically valid trend and seasonality
+  default_category: "All categories"
+  default_property: "Web search"
+  related_roles: [category, product, ingredient]     # 1 SerpApi search each (Google allows 1 query per related-queries call)
+  regional_intensity_roles: [product, category]                # 1 SerpApi search each (regional index 0-100 per keyword)
+  cache_ttl_hours: 168                  # identical requests are served from disk; keeps scores stable for a week
+  request_pause_seconds: 0.4
+
+# -----------------------------------------------------------------------------
+# Analytics: calibration of the demand score and the product scorecard
+# -----------------------------------------------------------------------------
+analytics:
+  min_days_for_trend: 330          # below this the window is too short for trend tests and seasonality
+  trend_alpha: 0.05                # significance level of the Mann-Kendall trend test
+  stable_band_pct: 5               # |year-on-year change| inside this band counts as "stable"
+  min_baseline_index: 1.0          # YoY is not computed when the prior-year average index is below this (too noisy)
+
+  # Demand score (0-100) = weighted mean of the components below. Components that cannot be
+  # computed (e.g. no regional data) are dropped and the remaining weights are re-normalised.
+  score_weights:
+    scale: 0.35        # share of category search interest the keyword captures
+    growth: 0.30       # year-on-year change (or annualised Theil-Sen trend if < 2 years of data)
+    breadth: 0.15      # share of regions with meaningful interest
+    evenness: 0.20     # stability of demand over time (low coefficient of variation)
+  calibration:
+    penetration_full_marks_pct: 40   # keyword avg interest = 40% of the category avg earns 100 on "scale"
+    growth_floor_pct: -30            # YoY at or below this scores 0
+    growth_cap_pct: 40               # YoY at or above this scores 100
+    breadth_region_threshold: 25     # a region counts as "interested" at index >= this (regional index 0-100)
+    breadth_full_marks_pct: 60       # 60% of regions interested earns 100
+    cv_best: 0.15                    # coefficient of variation at/below this scores 100
+    cv_worst: 0.80                   # at/above this scores 0
+  rating_bands: {strong: 65, moderate: 40}   # >= strong "Strong", >= moderate "Moderate", else "Weak"
+
+  data_confidence:
+    high_min_days: 1000
+    medium_min_days: 330
+    min_active_pct: 80               # keywords with fewer non-zero periods than this are flagged as sparse
+
+  # Scorecard: pass/fail criteria for "is this a good candidate?". metric = <role>.<field>.
+  # Fields: growth_pct, penetration_pct, breadth_pct, seasonal_range, score, avg, cv.
+  scorecard:
+    verdict_bands: {favourable: 0.70, mixed: 0.45}   # weighted pass share
+    criteria:
+      - {id: product_growth, metric: product.growth_pct, op: ">=", value: 0, weight: 2.0, label: "Product demand grows year on year (>= {value}%)"}
+      - {id: ingredient_growth, metric: ingredient.growth_pct, op: ">=", value: -5, weight: 1.5, label: "Key-ingredient demand is stable or growing (>= {value}%)"}
+      - {id: category_growth, metric: category.growth_pct, op: ">=", value: -5, weight: 1.5, label: "Category demand is stable or growing (>= {value}%)"}
+      - {id: need_growth, metric: need.growth_pct, op: ">=", value: -5, weight: 1.0, label: "Underlying need is stable or growing (>= {value}%)"}
+      - {id: penetration, metric: product.penetration_pct, op: ">=", value: 10, weight: 1.5, label: "Product captures at least {value}% of category search interest"}
+      - {id: breadth, metric: product.breadth_pct, op: ">=", value: 40, weight: 1.0, label: "Demand is geographically broad (at least {value}% of regions interested)"}
+      - {id: seasonality, metric: product.seasonal_range, op: "<=", value: 80, weight: 1.0, label: "Demand is not extremely seasonal (peak-to-trough range <= {value} index points)"}
+
+report:
+  prepared_by: "Jevin Chokshi"
+  embed_plotly: true          # true = report works offline (adds ~4 MB); false = loads Plotly from CDN
+
+# -----------------------------------------------------------------------------
+# UI option lists
+# -----------------------------------------------------------------------------
+locations:
+  India: "IN"
+  United States: "US"
+  United Kingdom: "GB"
+  United Arab Emirates: "AE"
+  Canada: "CA"
+  Australia: "AU"
+  Singapore: "SG"
+  Maharashtra (IN): "IN-MH"
+  Gujarat (IN): "IN-GJ"
+  Delhi (IN): "IN-DL"
+  Karnataka (IN): "IN-KA"
+  Tamil Nadu (IN): "IN-TN"
+  Worldwide: ""
+
+timeframes:
+  Past 12 months: "today 12-m"
+  Past 5 years: "today 5-y"
+  2004 to present: "all"
+
+categories:
+  All categories: 0
+  Health: 45
+  Beauty & fitness: 44
+  Shopping: 18
+  Food & drink: 71
+
+properties:
+  Web search: ""
+  YouTube search: "youtube"
+  Google Shopping: "froogle"
+  News search: "news"
+  Image search: "images"
